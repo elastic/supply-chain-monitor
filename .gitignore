@@ -23,6 +23,12 @@ last_serial.yaml
 
 # Secrets / config
 etc/slack.json
+etc/mail.json
+# Selected libraries can reveal internal package names; remove this line to version it
+etc/watchlist.json
+
+# Results database (SQLite + WAL files)
+data/
 
 # Downloaded package artifacts
 analysis/*/

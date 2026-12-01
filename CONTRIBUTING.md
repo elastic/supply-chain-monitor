@@ -62,6 +62,8 @@ pip install -r requirements-dev.txt
 - Python 3.9+
 - [Cursor Agent CLI](https://cursor.com/docs/cli/overview) (for LLM analysis features)
 - A Slack workspace and bot token (optional, for alert testing)
+- An SMTP server (optional, for e-mail alert testing; `python mailer.py --test`)
+- [ilspycmd](https://www.nuget.org/packages/ilspycmd) (optional, for NuGet assembly decompilation)
 
 ## Testing
 
@@ -69,14 +71,17 @@ pip install -r requirements-dev.txt
 # Run the linter
 ruff check .
 
+# Run the unit tests (offline)
+python -m unittest discover -s tests -t .
+
 # Run type checking (on Linux/macOS shells; on PowerShell list files explicitly)
-mypy --ignore-missing-imports monitor.py analyze_diff.py package_diff.py pypi_monitor.py slack.py top_pypi_packages.py
+mypy --ignore-missing-imports *.py
 
 # Run a one-shot scan to verify basic functionality
 python monitor.py --once --no-npm
 ```
 
-There is no formal test suite yet — contributions to add one are very welcome!
+The tests in `tests/` fake all network access (registries, SMTP, Slack, the LLM). Please add tests for new behavior there.
 
 ## Code Style
 

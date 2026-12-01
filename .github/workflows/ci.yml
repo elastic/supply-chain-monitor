@@ -27,6 +27,15 @@ jobs:
       - name: Compile all modules
         run: python -m compileall -q .
 
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Test optional Copilot provider without calling a model
+        run: |
+          python -m venv "$RUNNER_TEMP/copilot-provider"
+          "$RUNNER_TEMP/copilot-provider/bin/python" -m pip install -r requirements-copilot.txt
+          "$RUNNER_TEMP/copilot-provider/bin/python" -m unittest tests.test_review_providers -v
+
       - name: Mypy (non-blocking on first adoption)
         run: mypy --ignore-missing-imports *.py
         continue-on-error: true

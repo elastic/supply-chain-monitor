@@ -1,0 +1,11 @@
+{
+    "host": "smtp.example.com",
+    "port": 587,
+    "security": "starttls",
+    "username": "alerts@example.com",
+    "password": "set-here-or-use-SCM_SMTP_PASSWORD",
+    "from": "Supply Chain Monitor <alerts@example.com>",
+    "to": ["security-team@example.com"],
+    "subject_prefix": "[supply-chain-monitor]",
+    "dashboard_url": "http://127.0.0.1:8765"
+}

@@ -15,20 +15,25 @@ logger = logging.getLogger(__name__)
 
 PATH = os.path.dirname(os.path.abspath(__file__))
 slack_config_path = os.path.join(PATH, "etc", "slack.json")
-if os.path.exists(slack_config_path):
-    with open(slack_config_path, "rb") as f:
-        slack_config = json.load(f)
-else:
-    slack_config = None
-    logger.warning("Slack not configured")
+
 
 class Slack:
     def __init__(self):
-        if not slack_config:
-            return
-        self.url = slack_config["url"]
-        self.bot_token = slack_config["bot_token"]
-        self.channel = slack_config.get("channel")
+        # Load on use: an absent or broken config must not prevent startup,
+        # and a local config change should not require restarting the dashboard.
+        try:
+            with open(slack_config_path, "rb") as f:
+                config = json.load(f)
+            if not isinstance(config, dict) or not all(
+                isinstance(config.get(key), str) and config[key].strip()
+                for key in ("bot_token", "channel")
+            ):
+                raise ValueError
+        except (OSError, ValueError):
+            raise ValueError("Configure a bot token and channel in etc/slack.json to enable Slack") from None
+        self.url = config.get("url")
+        self.bot_token = config["bot_token"]
+        self.channel = config["channel"]
 
     def UrlPOST(self, url, params):
         params["token"] = self.bot_token
@@ -53,10 +58,9 @@ class Slack:
         try:
             response = urlopen(req, timeout=60)
             result = response.read()
-            print(result)
             result = json.loads(result)
         except Exception:
-            logger.error("Error in POST %s" % traceback.format_exc())
+            logger.error("Slack API request failed")
         return result
         
     def POST(self, url, params):
@@ -151,7 +155,6 @@ class Slack:
             params["thread_ts"] = thread_ts
         if blocks:
             params["blocks"] = blocks
-        print(params)
         time.sleep(0.1)
         return self.BotPOST(url, params)
 

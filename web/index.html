@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Supply Chain Monitor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="topbar">
+    <h1>Supply Chain Monitor</h1>
+    <div class="topbar-meta">
+      <button type="button" id="nav-toggle" aria-expanded="false" aria-controls="sidebar">Menu</button>
+      <span id="last-updated" class="muted">Loading…</span>
+      <label class="check"><input type="checkbox" id="auto-refresh" checked> Auto-refresh</label>
+      <button type="button" id="refresh-now">Refresh</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav id="sidebar" aria-label="Dashboard">
+      <div role="group" aria-labelledby="nav-monitor">
+        <h2 id="nav-monitor">Monitor</h2>
+        <a id="tab-overview" href="#overview" aria-current="page">Overview</a>
+        <a id="tab-watchlist" href="#watchlist-view">Selected libraries</a>
+      </div>
+      <div role="group" aria-labelledby="nav-analysis">
+        <h2 id="nav-analysis">Analysis</h2>
+        <a id="tab-run" href="#run">Run analysis</a>
+        <a id="tab-library" href="#library">Library results</a>
+        <a id="tab-releases" href="#releases-view">Releases</a>
+      </div>
+      <div role="group" aria-labelledby="nav-settings">
+        <h2 id="nav-settings">Settings</h2>
+        <a id="tab-notifications" href="#notifications">Notifications</a>
+      </div>
+    </nav>
+  <main id="main-content" tabindex="-1">
+    <div id="global-error" class="banner error" role="alert" hidden></div>
+    <section id="panel-overview" aria-labelledby="heading-overview">
+      <h2 id="heading-overview" tabindex="-1">Overview</h2>
+      <p class="muted">Monitor health and recorded verdicts by ecosystem. Select a verdict to explore its releases.</p>
+      <div id="summary" class="cards" aria-label="Summary by ecosystem"><p>Loading summary…</p></div>
+    </section>
+
+    <section id="panel-releases" aria-labelledby="heading-releases" hidden>
+      <h2 id="heading-releases" tabindex="-1">Releases</h2>
+      <form id="filters" class="toolbar" autocomplete="off">
+        <label>Ecosystem
+          <select name="ecosystem"><option value="">All</option></select>
+        </label>
+        <label>Verdict
+          <select name="status"><option value="">All</option></select>
+        </label>
+        <label class="check"><input type="checkbox" name="selected" value="1"> Selected libraries only</label>
+        <label class="grow">Search
+          <input type="search" name="q" placeholder="Package or version" maxlength="200">
+        </label>
+      </form>
+      <div class="table-wrap">
+        <table id="releases" class="data">
+          <thead>
+            <tr>
+              <th scope="col">Detected (UTC)</th>
+              <th scope="col">Ecosystem</th>
+              <th scope="col">Package</th>
+              <th scope="col">Version</th>
+              <th scope="col">Verdict</th>
+              <th scope="col">Watched as</th>
+              <th scope="col">Alerts</th>
+              <th scope="col" class="num">Duration</th>
+            </tr>
+          </thead>
+          <tbody><tr><td class="empty" colspan="8">Loading releases…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button type="button" id="prev-page" disabled>← Newer</button>
+        <span id="page-info" class="muted"></span>
+        <button type="button" id="next-page" disabled>Older →</button>
+      </div>
+    </section>
+
+    <section id="panel-library" aria-labelledby="heading-library" hidden>
+      <h2 id="heading-library" tabindex="-1">Library results</h2>
+      <div id="library-picker">
+        <form id="library-search" class="toolbar" autocomplete="off">
+          <label>Ecosystem
+            <select name="ecosystem"><option value="">All</option></select>
+          </label>
+          <label class="grow">Library name
+            <input type="search" name="q" placeholder="e.g. Serilog" maxlength="214">
+          </label>
+        </form>
+        <p class="muted small">Choose a library to see its recorded releases. Selected libraries appear here even before their first result.</p>
+        <div class="table-wrap">
+          <table id="library-catalog" class="data">
+            <thead><tr><th scope="col">Ecosystem</th><th scope="col">Library</th></tr></thead>
+            <tbody><tr><td class="empty" colspan="2">Loading libraries…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button type="button" id="catalog-prev-page" disabled>Previous</button>
+          <span id="catalog-page-info" class="muted"></span>
+          <button type="button" id="catalog-next-page" disabled>Next</button>
+        </div>
+      </div>
+      <div id="library-history" hidden>
+        <button type="button" id="choose-library">Choose another library</button>
+        <h2 id="library-title" tabindex="-1"></h2>
+        <div class="table-wrap">
+          <table id="library-releases" class="data" aria-labelledby="library-title"><tbody></tbody></table>
+        </div>
+        <div class="pager">
+          <button type="button" id="library-prev-page" disabled>← Newer</button>
+          <span id="library-page-info" class="muted"></span>
+          <button type="button" id="library-next-page" disabled>Older →</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-watchlist" aria-labelledby="heading-watchlist" hidden>
+      <h2 id="heading-watchlist" tabindex="-1">Selected libraries</h2>
+      <form id="add-watch" class="toolbar" autocomplete="off">
+        <label>Ecosystem
+          <select name="ecosystem" required></select>
+        </label>
+        <label class="grow">Package
+          <input name="package" required maxlength="214" placeholder="e.g. requests, @types/node, Newtonsoft.Json">
+        </label>
+        <label class="grow">Note
+          <input name="note" maxlength="500" placeholder="Optional">
+        </label>
+        <button type="submit" class="primary">Add</button>
+      </form>
+      <p id="watch-message" class="message" role="status" hidden></p>
+      <p class="muted small">
+        Selected libraries are monitored in addition to the top-N download rankings (PyPI, npm);
+        NuGet is monitored for selected packages only. A newly selected NuGet package starts from a
+        baseline of its existing versions, so only later releases are analyzed.
+        Entries from the watchlist file are read-only here — edit the file to change them.
+      </p>
+      <div class="table-wrap">
+        <table id="watchlist" class="data">
+          <thead>
+            <tr>
+              <th scope="col">Ecosystem</th>
+              <th scope="col">Package</th>
+              <th scope="col">Source</th>
+              <th scope="col">Note</th>
+              <th scope="col">Added (UTC)</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody><tr><td class="empty" colspan="6">Loading selected libraries…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="panel-run" aria-labelledby="heading-run" hidden>
+      <h2 id="heading-run" tabindex="-1">Run analysis</h2>
+      <p class="muted">Choose a selected library and release to compare. Selecting a version does not start a job.</p>
+      <form class="settings-card" id="analysis-form">
+        <div class="toolbar">
+          <label class="grow">Selected library
+            <select id="analysis-watch" name="watch_id" required disabled><option value="">Loading libraries…</option></select>
+          </label>
+          <label class="grow">Release version
+            <select id="analysis-version" name="version" required disabled><option value="">Choose a library first</option></select>
+          </label>
+        </div>
+        <p id="analysis-help" class="muted" role="status">Choose a library to load its published versions.</p>
+        <div id="analysis-preview" aria-live="polite"></div>
+        <p class="notice">Clicking Analyse or Re-analyse sends the package diff to <strong id="analysis-provider">the configured provider</strong> and may send alerts through enabled notification channels.</p>
+        <label id="analysis-force-label" class="confirm" hidden>
+          <input type="checkbox" id="analysis-force"> I confirm I want to re-analyse this recorded release.
+        </label>
+        <button type="submit" class="primary" id="analysis-submit" disabled>Analyse</button>
+        <p id="analysis-message" class="message" role="status" hidden></p>
+      </form>
+      <section aria-labelledby="jobs-title">
+        <h3 id="jobs-title">Analysis jobs</h3>
+        <p id="jobs-summary" class="muted" role="status">Loading jobs…</p>
+        <div class="table-wrap">
+          <table id="analysis-jobs" class="data" aria-labelledby="jobs-title">
+            <thead><tr><th scope="col">Job</th><th scope="col">Library</th><th scope="col">Version</th><th scope="col">State</th><th scope="col">Result</th></tr></thead>
+            <tbody><tr><td class="empty" colspan="5">Loading jobs…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="panel-notifications" aria-labelledby="heading-notifications" hidden>
+      <h2 id="heading-notifications" tabindex="-1">Notifications</h2>
+      <p class="muted">Choose which channels may send alerts. Command-line overrides take precedence over saved preferences.</p>
+      <form class="settings-card" id="notifications-form">
+        <fieldset id="notification-channels" disabled>
+          <legend>Alert channels</legend>
+          <label><input id="notifications-mail" name="mail" type="checkbox" aria-describedby="mail-effective"> Email</label>
+          <p id="mail-effective" class="muted"></p>
+          <label><input id="notifications-slack" name="slack" type="checkbox" aria-describedby="slack-effective"> Slack</label>
+          <p id="slack-effective" class="muted"></p>
+        </fieldset>
+        <button type="submit" id="notifications-save" class="primary" disabled>Save preferences</button>
+        <p id="notifications-message" class="message" role="status">Loading preferences…</p>
+      </form>
+    </section>
+  </main>
+  </div>
+
+  <div id="detail-backdrop" class="backdrop" hidden></div>
+  <aside id="detail" class="drawer" role="dialog" aria-modal="true" aria-labelledby="detail-title" hidden>
+    <header class="drawer-head">
+      <h2 id="detail-title"></h2>
+      <button type="button" id="detail-close" aria-label="Close details">✕</button>
+    </header>
+    <div id="detail-body" class="drawer-body"></div>
+  </aside>
+</body>
+</html>

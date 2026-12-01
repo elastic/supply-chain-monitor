@@ -2,21 +2,27 @@
 # Licensed under the MIT License. See LICENSE file in the project root for details.
 
 """
-Supply chain monitor for top PyPI and npm packages.
+Supply chain monitor for PyPI, npm, and NuGet packages.
 
-Polls PyPI and npm for new releases of the top N packages, diffs each new
-release against its previous version, analyzes the diff with Cursor Agent
-for signs of compromise, and alerts Slack if anything malicious is found.
+Polls PyPI and npm for new releases of the top N packages plus any selected
+libraries, and nuget.org for new releases of selected NuGet packages. Each new
+release is diffed against its previous version and analyzed with the selected provider
+for signs of compromise. Results are stored in SQLite (browse them with the
+dashboard); malicious findings are sent to Slack and/or e-mail.
 
-Both ecosystems are monitored by default. Use --no-pypi or --no-npm to
-disable one.
+All ecosystems are monitored by default. Use --no-pypi, --no-npm, or
+--no-nuget to disable one. Selected libraries come from etc/watchlist.json
+and the dashboard.
 
 Usage:
-    python monitor.py                          # monitor both PyPI and npm
+    python monitor.py                          # monitor PyPI, npm, and NuGet
     python monitor.py --top 15000              # top 15000 for each ecosystem
     python monitor.py --interval 120           # poll every 2 min
     python monitor.py --once                    # one-shot scan (no Slack by default)
     python monitor.py --slack                    # continuous, with Slack alerts
+    python monitor.py --mail                   # continuous, with e-mail alerts
+    python monitor.py --selected-only          # only the selected libraries
+    python monitor.py --dashboard              # also serve the web dashboard
     python monitor.py --no-npm                 # PyPI only
     python monitor.py --no-pypi               # npm only
     python monitor.py --no-pypi --npm-top 5000 # npm only, top 5000
@@ -28,6 +34,7 @@ import argparse
 import json
 import logging
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -35,33 +42,28 @@ import traceback
 import urllib.parse
 import urllib.request
 import xmlrpc.client
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from analyze_diff import parse_verdict, run_cursor_agent
-from package_diff import (
-    collect_files,
-    download_npm_package,
-    download_package,
-    extract_archive,
-    generate_report,
-    _label_from_archive,
+import nuget_registry
+from analysis_service import AnalysisService
+from analyze_diff import add_provider_arguments
+from dashboard import DEFAULT_PORT as DASHBOARD_PORT
+from dashboard import start_in_thread as start_dashboard
+from db import DEFAULT_DB_PATH, Database
+from mailer import DEFAULT_ERROR_INTERVAL, MAIL_CONFIG_PATH
+from package_diff import extract_archive, find_ilspycmd
+from watchlist import (
+    DEFAULT_WATCHLIST_PATH,
+    Watchlist,
+    WatchlistFileSync,
+    normalize,
 )
-from slack import Slack
 
 LOG_DIR = Path(__file__).parent / "logs"
-LOG_DIR.mkdir(exist_ok=True)
-LOG_FILE = LOG_DIR / f"monitor_{datetime.now().strftime('%Y%m%d')}.log"
-
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    level=logging.INFO,
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-    ],
-)
 log = logging.getLogger("monitor")
 
 PYPI_XMLRPC = "https://pypi.org/pypi"
@@ -76,7 +78,51 @@ NPM_REGISTRY = "https://registry.npmjs.org"
 NPM_SEARCH = "https://registry.npmjs.org/-/v1/search"
 NPM_MAX_CHANGES_PER_CYCLE = 10000
 
+WATCHLIST_SYNC_SECONDS = 10
+PURGE_INTERVAL_SECONDS = 86400
+
 _state_lock = threading.Lock()
+
+
+@dataclass
+class Runtime:
+    """Polling-only state; manual requests never inherit the poller's force flag."""
+
+    service: AnalysisService
+    reanalyze: bool = False
+    stop: threading.Event = field(default_factory=threading.Event)
+
+    def process(
+        self, ecosystem: str, package: str, version: str, rank: int | None, *, selected: bool,
+        versions: list[str] | None = None,
+    ) -> str:
+        if ecosystem == "nuget":
+            def nuget_previous(pkg: str, ver: str) -> str | None:
+                return nuget_registry.get_previous_version(pkg, ver, versions)
+            previous: Callable[[str, str], str | None] = nuget_previous
+        else:
+            previous = get_previous_version if ecosystem == "pypi" else npm_get_previous_version
+        try:
+            return self.service.run_poll(
+                ecosystem, package, version, rank, selected=selected, get_previous=previous, force=self.reanalyze,
+            )
+        except sqlite3.Error:
+            log.exception("[%s] Could not process %s %s in the results database", ecosystem, package, version)
+            return "error"
+
+    def record_poll(
+        self, ecosystem: str, success: bool, error: str | None = None, position: str | None = None,
+    ) -> None:
+        try:
+            self.service.db.update_poll_status(ecosystem, success=success, error=error, position=position)
+        except sqlite3.Error:
+            log.exception("Could not record poll status for %s", ecosystem)
+
+    def poll_thread(self, loop, *args, **kwargs) -> None:
+        try:
+            loop(self, *args, **kwargs)
+        finally:
+            self.service.db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -188,121 +234,9 @@ def get_previous_version(package: str, new_version: str) -> str | None:
     return versions_with_files[idx - 1]
 
 
-def _diff_one_artifact(
-    package: str, old_version: str, new_version: str,
-    tmp: Path, packagetype: str,
-) -> str | None:
-    """Download, extract, and diff a single artifact type. Returns report or None."""
-    tag = packagetype.replace("bdist_", "")
-    try:
-        archive_old = download_package(package, old_version, tmp / f"dl_old_{tag}", packagetype=packagetype)
-        archive_new = download_package(package, new_version, tmp / f"dl_new_{tag}", packagetype=packagetype)
-    except RuntimeError:
-        return None
-
-    root_old = extract_archive(archive_old, tmp / f"ext_old_{tag}")
-    root_new = extract_archive(archive_new, tmp / f"ext_new_{tag}")
-
-    files_old = collect_files(root_old)
-    files_new = collect_files(root_new)
-
-    label_old = _label_from_archive(archive_old)
-    label_new = _label_from_archive(archive_new)
-
-    return generate_report(package, label_old, label_new, files_old, files_new)
-
-
-def diff_package(package: str, old_version: str, new_version: str) -> tuple[str | None, Path | None]:
-    """Download, extract, and diff two versions. Returns (report_text, temp_dir) or (None, None).
-
-    Diffs both wheel and sdist when both are available for the old and new
-    version, so attacks hidden in only one artifact type are still caught.
-    """
-    safe_name = package.replace("/", "_").replace("@", "")
-    tmp = Path(tempfile.mkdtemp(prefix=f"scm_{safe_name}_"))
-    try:
-        reports: list[str] = []
-        for ptype in ("bdist_wheel", "sdist"):
-            report = _diff_one_artifact(package, old_version, new_version, tmp, ptype)
-            if report:
-                reports.append(report)
-
-        if not reports:
-            raise RuntimeError(f"No common artifact types for {package} {old_version} / {new_version}")
-
-        if len(reports) > 1:
-            log.info("Diffed both wheel and sdist for %s", package)
-
-        combined = "\n\n---\n\n".join(reports)
-        return combined, tmp
-    except Exception:
-        log.error("Diff failed for %s %s->%s:\n%s", package, old_version, new_version, traceback.format_exc())
-        shutil.rmtree(tmp, ignore_errors=True)
-        return None, None
-
-
-def analyze_report(
-    report: str,
-    package: str,
-    new_version: str,
-    *,
-    model: str | None = None,
-) -> tuple[str, str]:
-    """Write report to a temp workspace, run Cursor Agent, return (verdict, analysis)."""
-    safe_name = package.replace("/", "_").replace("@", "")
-    workspace = Path(tempfile.mkdtemp(prefix=f"scm_analyze_{safe_name}_"))
-    diff_file = workspace / f"{safe_name}_diff.md"
-    diff_file.write_text(report, encoding="utf-8")
-    log.info("Diff written to %s", diff_file)
-    try:
-        raw_output = run_cursor_agent(diff_file, model=model or "composer-2-fast")
-        verdict, analysis = parse_verdict(raw_output)
-    except Exception:
-        log.error("Analysis failed for %s %s:\n%s", package, new_version, traceback.format_exc())
-        log.error("Diff preserved at %s", diff_file)
-        return "error", traceback.format_exc()
-    else:
-        shutil.rmtree(workspace, ignore_errors=True)
-        return verdict, analysis
-
-
-def send_slack_alert(
-    package: str,
-    version: str,
-    rank: int,
-    verdict: str,
-    analysis: str,
-    slack: bool = False,
-    ecosystem: str = "pypi",
-):
-    """Send a Slack alert for a malicious package (only if slack=True)."""
-    if ecosystem == "npm":
-        eco_label = "npm"
-        pkg_url = f"https://www.npmjs.com/package/{package}/v/{version}"
-    else:
-        eco_label = "PyPI"
-        pkg_url = f"https://pypi.org/project/{package}/{version}/"
-
-    header = f":rotating_light: *Supply Chain Alert: {package} {version}*"
-    body = (
-        f"{header}\n\n"
-        f"*Rank:* #{rank:,} of top {eco_label} packages\n"
-        f"*Verdict:* `{verdict.upper()}`\n"
-        f"*{eco_label}:* {pkg_url}\n\n"
-        f"*Analysis summary (truncated):*\n"
-        f"```\n{analysis[:2800]}\n```"
-    )
-
-    if not slack:
-        log.info("Slack disabled — alert not sent:\n%s", body)
-        return
-
-    try:
-        s = Slack()
-        s.SendMessage(s.channel, body)
-        log.info("Slack alert sent for %s %s", package, version)
-    except Exception:
-        log.error("Failed to send Slack alert:\n%s", traceback.format_exc())
+def _last_line(text: str) -> str:
+    lines = [line for line in text.strip().splitlines() if line.strip()]
+    return lines[-1] if lines else text
 
 
 # ---------------------------------------------------------------------------
@@ -479,79 +413,11 @@ def npm_get_previous_version(package: str, new_version: str) -> str | None:
     return sorted_versions[idx - 1] if idx > 0 else None
 
 
-def npm_diff_package(
-    package: str, old_version: str, new_version: str
-) -> tuple[str | None, Path | None]:
-    """Download, extract, and diff two npm package versions."""
-    safe_name = package.replace("/", "_").replace("@", "")
-    tmp = Path(tempfile.mkdtemp(prefix=f"scm_npm_{safe_name}_"))
-    try:
-        archive_old = download_npm_package(package, old_version, tmp / "dl_old")
-        archive_new = download_npm_package(package, new_version, tmp / "dl_new")
-
-        root_old = extract_archive(archive_old, tmp / "ext_old")
-        root_new = extract_archive(archive_new, tmp / "ext_new")
-
-        files_old = collect_files(root_old)
-        files_new = collect_files(root_new)
-
-        label_old = _label_from_archive(archive_old)
-        label_new = _label_from_archive(archive_new)
-
-        report = generate_report(package, label_old, label_new, files_old, files_new)
-        return report, tmp
-    except Exception:
-        log.error(
-            "npm diff failed for %s %s->%s:\n%s",
-            package, old_version, new_version, traceback.format_exc(),
-        )
-        shutil.rmtree(tmp, ignore_errors=True)
-        return None, None
-
-
-def process_npm_release(
-    package: str,
-    new_version: str,
-    rank: int,
-    slack: bool = False,
-    *,
-    model: str | None = None,
-) -> str:
-    """Full pipeline for one npm release: diff -> analyze -> alert. Returns verdict."""
-    log.info("[npm] Processing %s %s (rank #%s)...", package, new_version, f"{rank:,}")
-
-    old_version = npm_get_previous_version(package, new_version)
-    if not old_version:
-        log.warning("[npm] No previous version found for %s, skipping diff", package)
-        return "skipped"
-
-    log.info("[npm] Diffing %s %s -> %s", package, old_version, new_version)
-    report, tmp_dir = npm_diff_package(package, old_version, new_version)
-    if not report:
-        return "error"
-
-    try:
-        log.info("[npm] Analyzing diff for %s...", package)
-        verdict, analysis = analyze_report(report, package, new_version, model=model)
-        log.info("[npm] Verdict for %s %s: %s", package, new_version, verdict.upper())
-
-        if verdict == "malicious":
-            send_slack_alert(
-                package, new_version, rank, verdict, analysis,
-                slack=slack, ecosystem="npm",
-            )
-
-        return verdict
-    finally:
-        if tmp_dir:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
 # ---------------------------------------------------------------------------
 # Core loop — PyPI
 # ---------------------------------------------------------------------------
 
-def extract_new_releases(events: list, watchlist: dict[str, int]) -> list[tuple[str, str, int]]:
+def extract_new_releases(events: list, watchlist: Watchlist | dict[str, int]) -> list[tuple[str, str, int]]:
     """Return deduplicated [(package, version, timestamp)] for 'new release' events in the watchlist."""
     seen = set()
     releases = []
@@ -567,49 +433,13 @@ def extract_new_releases(events: list, watchlist: dict[str, int]) -> list[tuple[
     return releases
 
 
-def process_release(
-    package: str,
-    new_version: str,
-    rank: int,
-    slack: bool = False,
-    *,
-    model: str | None = None,
-) -> str:
-    """Full pipeline for one release: diff -> analyze -> alert. Returns verdict."""
-    log.info("[pypi] Processing %s %s (rank #%s)...", package, new_version, f"{rank:,}")
-
-    old_version = get_previous_version(package, new_version)
-    if not old_version:
-        log.warning("[pypi] No previous version found for %s, skipping diff", package)
-        return "skipped"
-
-    log.info("[pypi] Diffing %s %s -> %s", package, old_version, new_version)
-    report, tmp_dir = diff_package(package, old_version, new_version)
-    if not report:
-        return "error"
-
-    try:
-        log.info("[pypi] Analyzing diff for %s...", package)
-        verdict, analysis = analyze_report(report, package, new_version, model=model)
-        log.info("[pypi] Verdict for %s %s: %s", package, new_version, verdict.upper())
-
-        if verdict == "malicious":
-            send_slack_alert(package, new_version, rank, verdict, analysis, slack=slack)
-
-        return verdict
-    finally:
-        if tmp_dir:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
 def poll_loop(
-    watchlist: dict[str, int],
+    runtime: Runtime,
+    watchlist: Watchlist,
     interval: int,
-    slack: bool = False,
     *,
     initial_serial: int | None = None,
     state_path: Path | None = None,
-    model: str | None = None,
 ):
     state_path = state_path or LAST_SERIAL_PATH
     client = xmlrpc.client.ServerProxy(PYPI_XMLRPC)
@@ -639,16 +469,19 @@ def poll_loop(
     stats = {"checked": 0, "benign": 0, "malicious": 0, "error": 0, "skipped": 0}
 
     try:
-        while True:
+        while not runtime.stop.is_set():
+            watchlist.refresh()
             try:
                 events = client.changelog_since_serial(serial)
             except Exception:
                 log.error("[pypi] Failed to fetch changelog:\n%s", traceback.format_exc())
-                time.sleep(interval)
+                runtime.record_poll("pypi", False, _last_line(traceback.format_exc()), f"serial {serial}")
+                runtime.stop.wait(interval)
                 continue
 
             if not events:
-                time.sleep(interval)
+                runtime.record_poll("pypi", True, position=f"serial {serial}")
+                runtime.stop.wait(interval)
                 continue
 
             new_serial = max(e[4] for e in events)
@@ -661,29 +494,29 @@ def poll_loop(
                 )
 
             for package, version, ts in releases:
-                rank = watchlist.get(package.lower(), 0)
-                verdict = process_release(
-                    package, version, rank, slack=slack, model=model,
-                )
+                rank, selected = watchlist.lookup(package) or (None, False)
+                if runtime.stop.is_set():
+                    return
+                verdict = runtime.process("pypi", package, version, rank, selected=selected)
                 stats["checked"] += 1
                 stats[verdict] = stats.get(verdict, 0) + 1
                 log.info("[pypi] Stats: %s", stats)
 
             serial = new_serial
             save_last_serial(serial, state_path)
-            time.sleep(interval)
+            runtime.record_poll("pypi", True, position=f"serial {serial}")
+            runtime.stop.wait(interval)
 
     except KeyboardInterrupt:
         log.info("[pypi] Stopped. Last serial: %s | Stats: %s", f"{serial:,}", stats)
 
 
 def run_once(
-    watchlist: dict[str, int],
-    slack: bool = False,
+    runtime: Runtime,
+    watchlist: Watchlist,
     lookback_seconds: int = 600,
     *,
     since_serial: int | None = None,
-    model: str | None = None,
 ):
     client = xmlrpc.client.ServerProxy(PYPI_XMLRPC)
     current_serial = client.changelog_last_serial()
@@ -698,17 +531,20 @@ def run_once(
         log.info("[pypi] One-shot: checking events from serial %s to %s (~last %s min)",
                  f"{estimated_start:,}", f"{current_serial:,}", lookback_seconds // 60)
 
+    position = f"serial {current_serial!s}"
     events = client.changelog_since_serial(estimated_start)
     if not events:
         log.info("[pypi] No events found.")
+        runtime.record_poll("pypi", True, position=position)
         return
 
     releases = extract_new_releases(events, watchlist)
     log.info("[pypi] %s new watchlist releases in window", len(releases))
 
     for package, version, ts in releases:
-        rank = watchlist.get(package.lower(), 0)
-        process_release(package, version, rank, slack=slack, model=model)
+        rank, selected = watchlist.lookup(package) or (None, False)
+        runtime.process("pypi", package, version, rank, selected=selected)
+    runtime.record_poll("pypi", True, position=position)
 
 
 # ---------------------------------------------------------------------------
@@ -716,13 +552,12 @@ def run_once(
 # ---------------------------------------------------------------------------
 
 def npm_poll_loop(
-    watchlist: dict[str, int],
+    runtime: Runtime,
+    watchlist: Watchlist,
     interval: int,
-    slack: bool = False,
     *,
     initial_seq: int | None = None,
     state_path: Path | None = None,
-    model: str | None = None,
 ):
     state_path = state_path or LAST_SERIAL_PATH
 
@@ -760,8 +595,9 @@ def npm_poll_loop(
     stats = {"checked": 0, "benign": 0, "malicious": 0, "error": 0, "skipped": 0}
 
     try:
-        while True:
+        while not runtime.stop.is_set():
             cycle_start = time.time()
+            watchlist.refresh()
 
             try:
                 changed_packages: set[str] = set()
@@ -780,7 +616,8 @@ def npm_poll_loop(
                 seq = current_seq
             except Exception:
                 log.error("[npm] Failed to fetch changes:\n%s", traceback.format_exc())
-                time.sleep(interval)
+                runtime.record_poll("npm", False, _last_line(traceback.format_exc()), f"seq {seq}")
+                runtime.stop.wait(interval)
                 continue
 
             releases: list[tuple[str, str]] = []
@@ -799,28 +636,27 @@ def npm_poll_loop(
                 )
 
             for pkg, version in releases:
-                rank = watchlist.get(pkg.lower(), 0)
-                verdict = process_npm_release(
-                    pkg, version, rank, slack=slack, model=model,
-                )
+                rank, selected = watchlist.lookup(pkg) or (None, False)
+                if runtime.stop.is_set():
+                    return
+                verdict = runtime.process("npm", pkg, version, rank, selected=selected)
                 stats["checked"] += 1
                 stats[verdict] = stats.get(verdict, 0) + 1
                 log.info("[npm] Stats: %s", stats)
 
             poll_epoch = cycle_start
             save_npm_state(seq, poll_epoch, state_path)
-            time.sleep(interval)
+            runtime.record_poll("npm", True, position=f"seq {seq}")
+            runtime.stop.wait(interval)
 
     except KeyboardInterrupt:
         log.info("[npm] Stopped. Last seq: %s | Stats: %s", f"{seq:,}", stats)
 
 
 def npm_run_once(
-    watchlist: dict[str, int],
-    slack: bool = False,
+    runtime: Runtime,
+    watchlist: Watchlist,
     lookback_seconds: int = 600,
-    *,
-    model: str | None = None,
 ):
     """One-shot: check for npm releases published in the last *lookback_seconds*."""
     cutoff_epoch = time.time() - lookback_seconds
@@ -857,22 +693,169 @@ def npm_run_once(
     log.info("[npm] %d new watchlist releases to process", len(releases))
 
     for pkg, version in releases:
-        rank = watchlist.get(pkg.lower(), 0)
-        process_npm_release(pkg, version, rank, slack=slack, model=model)
+        rank, selected = watchlist.lookup(pkg) or (None, False)
+        runtime.process("npm", pkg, version, rank, selected=selected)
+    runtime.record_poll("npm", True, position=f"seq {seq}")
+
+
+# ---------------------------------------------------------------------------
+# NuGet (selected packages only)
+# ---------------------------------------------------------------------------
+
+def nuget_poll_cycle(
+    runtime: Runtime,
+    watchlist: Watchlist,
+    stats: dict[str, int],
+    *,
+    fetch_versions: Callable[[str], list[str]] = nuget_registry.get_versions,
+) -> None:
+    """Check every selected NuGet package once and process its new versions."""
+    db = runtime.service.db
+    watchlist.refresh()
+    selected = dict(watchlist.selected)
+    releases, errors = nuget_registry.detect_new_versions(db, selected, fetch_versions=fetch_versions)
+    if releases:
+        log.info("[nuget] %d new releases of selected packages detected", len(releases))
+
+    for package, version, versions in releases:
+        if runtime.stop.is_set():
+            return
+        verdict = runtime.process("nuget", package, version, None, selected=True, versions=versions)
+        key = normalize("nuget", package)
+        # Skip if the package was unselected meanwhile, so a later
+        # re-add starts from a fresh baseline.
+        if key in db.selected_packages("nuget"):
+            db.add_known_versions("nuget", key, [version])
+        stats["checked"] += 1
+        stats[verdict] = stats.get(verdict, 0) + 1
+        log.info("[nuget] Stats: %s", stats)
+
+    runtime.record_poll(
+        "nuget", not errors,
+        "; ".join(errors) if errors else None,
+        position=f"{len(selected)} selected packages",
+    )
+
+
+def nuget_poll_loop(
+    runtime: Runtime,
+    watchlist: Watchlist,
+    interval: int,
+):
+    """Poll the version list of every selected NuGet package each *interval* seconds."""
+    log.info(
+        "[nuget] Watching %d selected packages — polling every %ss",
+        len(watchlist.selected), interval,
+    )
+    stats = {"checked": 0, "benign": 0, "malicious": 0, "error": 0, "skipped": 0}
+
+    try:
+        while not runtime.stop.is_set():
+            try:
+                nuget_poll_cycle(runtime, watchlist, stats)
+            except Exception:
+                log.exception("[nuget] Poll cycle failed")
+                runtime.record_poll("nuget", False, _last_line(traceback.format_exc()))
+            runtime.stop.wait(interval)
+
+    except KeyboardInterrupt:
+        log.info("[nuget] Stopped. Stats: %s", stats)
+
+
+def nuget_run_once(
+    runtime: Runtime,
+    watchlist: Watchlist,
+    lookback_seconds: int = 600,
+):
+    """One-shot: check the NuGet catalog for releases of selected packages in the last *lookback_seconds*."""
+    selected = dict(watchlist.selected)
+    if not selected:
+        log.info("[nuget] No selected NuGet packages — nothing to check")
+        return
+
+    log.info(
+        "[nuget] One-shot: checking the catalog for %d selected packages (~last %d min)",
+        len(selected), lookback_seconds // 60,
+    )
+    try:
+        releases = nuget_registry.catalog_releases(selected, time.time() - lookback_seconds)
+    except (OSError, ValueError):
+        log.exception("[nuget] Failed to read the NuGet catalog")
+        runtime.record_poll("nuget", False, _last_line(traceback.format_exc()))
+        return
+
+    log.info("[nuget] %d new releases of selected packages in window", len(releases))
+    for package, version in releases:
+        runtime.process("nuget", package, version, None, selected=True)
+    runtime.record_poll("nuget", True, position=f"{len(selected)} selected packages")
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
+def _purge_diffs(db: Database, days: int) -> None:
+    try:
+        purged = db.purge_old_diffs(days)
+    except sqlite3.Error:
+        log.exception("Could not purge old diffs")
+        return
+    if purged:
+        log.info("Dropped stored diffs of %d benign/skipped releases older than %d days", purged, days)
+
+
+def _supervise(threads: list[threading.Thread], file_sync: WatchlistFileSync, db: Database, retain_days: int) -> None:
+    """Wait for the poll threads while re-syncing the watchlist file and purging old diffs."""
+    last_sync = last_purge = time.monotonic()
+    while any(t.is_alive() for t in threads):
+        time.sleep(1)
+        now = time.monotonic()
+        if now - last_sync >= WATCHLIST_SYNC_SECONDS:
+            last_sync = now
+            try:
+                file_sync.maybe_sync()
+            except sqlite3.Error:
+                log.exception("Could not sync the watchlist file")
+        if now - last_purge >= PURGE_INTERVAL_SECONDS:
+            last_purge = now
+            _purge_diffs(db, retain_days)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Supply chain monitor (PyPI + npm)")
+    parser = argparse.ArgumentParser(description="Supply chain monitor (PyPI + npm + NuGet)")
     parser.add_argument("--top", type=int, default=15000, help="Top N packages to watch per ecosystem (default: 15000)")
     parser.add_argument("--interval", type=int, default=300, help="Poll interval in seconds (default: 300)")
     parser.add_argument("--once", action="store_true", help="Single pass over recent events, then exit")
     parser.add_argument("--slack", action="store_true", help="Enable Slack alerts for malicious findings")
-    parser.add_argument("--model", help="Override model for Cursor Agent analysis")
+    add_provider_arguments(parser)
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging (includes agent raw output)")
+
+    selection_group = parser.add_argument_group("Selected libraries and results")
+    selection_group.add_argument("--selected-only", action="store_true",
+                                 help="Watch only the selected libraries (skip the top-N download rankings)")
+    selection_group.add_argument("--watchlist", type=Path, default=DEFAULT_WATCHLIST_PATH, metavar="PATH",
+                                 help="Selected libraries file (default: etc/watchlist.json)")
+    selection_group.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, metavar="PATH",
+                                 help="SQLite results database (default: data/monitor.db)")
+    selection_group.add_argument("--retain-diffs-days", type=int, default=30, metavar="N",
+                                 help="Drop stored diffs of benign/skipped releases after N days; "
+                                      "malicious/unknown/error diffs are kept. 0 keeps all (default: 30)")
+    selection_group.add_argument("--reanalyze", action="store_true",
+                                 help="Re-analyze releases that already have a verdict in the database")
+
+    mail_group = parser.add_argument_group("E-mail alerts")
+    mail_group.add_argument("--mail", action="store_true",
+                            help="E-mail malicious findings immediately and error/unknown verdicts as a digest")
+    mail_group.add_argument("--mail-config", type=Path, default=MAIL_CONFIG_PATH, metavar="PATH",
+                            help="SMTP settings (default: etc/mail.json)")
+    mail_group.add_argument("--mail-error-interval", type=int, default=DEFAULT_ERROR_INTERVAL, metavar="SECONDS",
+                            help=f"Send the error/unknown digest at most every N seconds (default: {DEFAULT_ERROR_INTERVAL})")
+
+    dashboard_group = parser.add_argument_group("Dashboard")
+    dashboard_group.add_argument("--dashboard", action="store_true",
+                                 help="Also serve the results dashboard on 127.0.0.1 (not with --once)")
+    dashboard_group.add_argument("--dashboard-port", type=int, default=DASHBOARD_PORT, metavar="PORT",
+                                 help=f"Dashboard port (default: {DASHBOARD_PORT})")
 
     pypi_group = parser.add_argument_group("PyPI options")
     pypi_group.add_argument("--no-pypi", action="store_true", help="Disable PyPI monitoring")
@@ -886,73 +869,122 @@ def main():
     npm_group.add_argument("--npm-seq", type=int, default=None, metavar="N",
                            help="npm replication sequence to start from")
 
+    nuget_group = parser.add_argument_group("NuGet options")
+    nuget_group.add_argument("--no-nuget", action="store_true",
+                             help="Disable NuGet monitoring (NuGet covers selected packages only)")
+
     args = parser.parse_args()
 
-    if args.debug:
-        logging.getLogger().setLevel(logging.DEBUG)
+    LOG_DIR.mkdir(exist_ok=True)
+    logging.basicConfig(
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        level=logging.DEBUG if args.debug else logging.INFO,
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(LOG_DIR / f"monitor_{datetime.now().strftime('%Y%m%d')}.log", encoding="utf-8"),
+        ],
+    )
 
     enable_pypi = not args.no_pypi
     enable_npm = not args.no_npm
+    enable_nuget = not args.no_nuget
 
-    if not enable_pypi and not enable_npm:
-        parser.error("Cannot disable both --no-pypi and --no-npm")
+    if not (enable_pypi or enable_npm or enable_nuget):
+        parser.error("Cannot disable all of --no-pypi, --no-npm and --no-nuget")
+    if args.once and args.dashboard:
+        parser.error("--dashboard cannot be combined with --once (run dashboard.py to browse results)")
+    if args.mail_error_interval < 1:
+        parser.error("--mail-error-interval must be at least 1 second")
 
-    if args.once:
-        if enable_pypi:
-            pypi_watchlist = load_watchlist(args.top)
-            run_once(
-                pypi_watchlist,
-                slack=args.slack,
-                since_serial=args.serial,
-                model=args.model,
-            )
-        if enable_npm:
-            npm_top = args.npm_top or args.top
-            npm_watchlist = load_npm_watchlist(npm_top)
-            npm_run_once(npm_watchlist, slack=args.slack, model=args.model)
-    else:
-        threads: list[threading.Thread] = []
-
-        if enable_pypi:
-            pypi_watchlist = load_watchlist(args.top)
-            t = threading.Thread(
-                target=poll_loop,
-                args=(pypi_watchlist, args.interval),
-                kwargs={
-                    "slack": args.slack,
-                    "initial_serial": args.serial,
-                    "model": args.model,
-                },
-                daemon=True,
-                name="pypi-poll",
-            )
-            threads.append(t)
-
-        if enable_npm:
-            npm_top = args.npm_top or args.top
-            npm_watchlist = load_npm_watchlist(npm_top)
-            t = threading.Thread(
-                target=npm_poll_loop,
-                args=(npm_watchlist, args.interval),
-                kwargs={
-                    "slack": args.slack,
-                    "initial_seq": args.npm_seq,
-                    "model": args.model,
-                },
-                daemon=True,
-                name="npm-poll",
-            )
-            threads.append(t)
-
-        for t in threads:
-            t.start()
-
+    with ExitStack() as stack:
+        db = Database(args.db)
+        stack.callback(db.close)
         try:
-            while any(t.is_alive() for t in threads):
-                time.sleep(1)
-        except KeyboardInterrupt:
-            log.info("Shutting down (Ctrl+C)...")
-            # Daemon threads will be cleaned up on exit
+            service = AnalysisService(
+                db, provider=args.provider, model=args.model, max_parts=args.copilot_max_parts,
+                mail=args.mail, slack=args.slack,
+                mail_config=args.mail_config, error_interval=args.mail_error_interval,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        stack.callback(service.close)
+        _monitor(args, parser, Runtime(service, args.reanalyze), stack)
+
+
+def _monitor(args, parser: argparse.ArgumentParser, runtime: Runtime, stack: ExitStack) -> None:
+    db = runtime.service.db
+    log.info("Results database: %s", args.db)
+
+    recovered = db.recover_interrupted()
+    if recovered:
+        log.warning("Marked %d releases interrupted by a previous run as errors", recovered)
+    _purge_diffs(db, args.retain_diffs_days)
+
+    file_sync = WatchlistFileSync(db, args.watchlist)
+    try:
+        counts = file_sync.sync()
+    except (ValueError, TypeError) as e:
+        parser.error(f"Invalid watchlist file: {e}")
+    if args.watchlist.exists():
+        log.info("Selected libraries file %s synced: %s", args.watchlist, counts)
+
+    if not args.no_nuget and not find_ilspycmd():
+        log.warning(
+            "[nuget] ilspycmd not found — changed NuGet assemblies are compared by size only. "
+            "Install it with: dotnet tool install -g ilspycmd",
+        )
+
+    if args.dashboard:
+        try:
+            server = start_dashboard(db, port=args.dashboard_port, watchlist_path=args.watchlist, service=runtime.service)
+        except OSError as e:
+            parser.error(f"Cannot start the dashboard on port {args.dashboard_port}: {e}")
+        stack.callback(server.server_close)
+        stack.callback(server.shutdown)
+        log.info("Dashboard: http://127.0.0.1:%d/", args.dashboard_port)
+
+    def build_watchlist(ecosystem: str, loader: Callable[[int], dict[str, int]] | None, top_n: int) -> Watchlist:
+        top = loader(top_n) if loader is not None and not args.selected_only else {}
+        watchlist = Watchlist(ecosystem, top, db)
+        log.info("Watching %s", watchlist.describe())
+        if ecosystem == "nuget" and not watchlist.selected:
+            log.warning("[nuget] No NuGet packages selected yet — add them to %s or in the dashboard", args.watchlist)
+        return watchlist
+
+    npm_top = args.npm_top or args.top
+    if args.once:
+        if not args.no_pypi:
+            run_once(runtime, build_watchlist("pypi", load_watchlist, args.top), since_serial=args.serial)
+        if not args.no_npm:
+            npm_run_once(runtime, build_watchlist("npm", load_npm_watchlist, npm_top))
+        if not args.no_nuget:
+            nuget_run_once(runtime, build_watchlist("nuget", None, 0))
+        return
+
+    threads: list[threading.Thread] = []
+
+    def add_poller(loop, watchlist: Watchlist, **kwargs):
+        threads.append(threading.Thread(
+            target=runtime.poll_thread, args=(loop, watchlist, args.interval), kwargs=kwargs,
+            daemon=True, name=f"{watchlist.ecosystem}-poll",
+        ))
+
+    if not args.no_pypi:
+        add_poller(poll_loop, build_watchlist("pypi", load_watchlist, args.top), initial_serial=args.serial)
+    if not args.no_npm:
+        add_poller(npm_poll_loop, build_watchlist("npm", load_npm_watchlist, npm_top), initial_seq=args.npm_seq)
+    if not args.no_nuget:
+        add_poller(nuget_poll_loop, build_watchlist("nuget", None, 0))
+
+    for thread in threads:
+        thread.start()
+    try:
+        _supervise(threads, file_sync, db, args.retain_diffs_days)
+    except KeyboardInterrupt:
+        log.info("Shutting down (Ctrl+C)...")
+    finally:
+        runtime.stop.set()
 
 
 if __name__ == "__main__":

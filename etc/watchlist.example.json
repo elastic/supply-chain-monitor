@@ -1,0 +1,5 @@
+{
+    "pypi": ["requests", "urllib3"],
+    "npm": ["axios", "@types/node"],
+    "nuget": ["Newtonsoft.Json", "Serilog"]
+}
